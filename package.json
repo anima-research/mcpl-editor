@@ -15,6 +15,7 @@
     "start": "node --import tsx src/index.ts",
     "build": "tsc && npm --prefix ui install && npm --prefix ui run build && mkdir -p dist/ui && cp -R ui/dist dist/ui/",
     "typecheck": "tsc --noEmit",
+    "test": "bun test",
     "dev": "node --import tsx src/index.ts",
     "dev:ui": "cd ui && npm run dev"
   },

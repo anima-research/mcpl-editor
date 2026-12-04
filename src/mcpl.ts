@@ -15,8 +15,10 @@ import { method, textContent } from '@animalabs/mcpl-core';
 import type { DocumentModel } from './document.js';
 import type { ChatManager } from './chat.js';
 import { CHAT_CHANNEL } from './chat.js';
-import { featureSets, isEnabled, featureSetForTool } from './feature-sets.js';
+import { featureSets, isEnabled, featureSetForTool, updateEnabledFeatureSets } from './feature-sets.js';
 import { toolDefinitions } from './tools.js';
+
+const knownTools = new Set(toolDefinitions.map(t => t.name));
 
 // ============================================================================
 // Constants
@@ -118,6 +120,9 @@ export class EditorMcplServer {
   // ==========================================================================
 
   private async handleInitialize(): Promise<void> {
+    this.mcplEnabled = false;
+    this.enabledFeatureSets.clear();
+
     const msg = await this.conn!.nextMessage();
     if (msg.type !== 'request' || msg.request.method !== 'initialize') {
       throw new Error('Expected initialize request');
@@ -218,12 +223,7 @@ export class EditorMcplServer {
     switch (notif.method) {
       case method.FEATURE_SETS_UPDATE: {
         const params = (notif.params ?? {}) as { enabled?: string[]; disabled?: string[] };
-        if (params.enabled) {
-          for (const name of params.enabled) this.enabledFeatureSets.add(name);
-        }
-        if (params.disabled) {
-          for (const name of params.disabled) this.enabledFeatureSets.delete(name);
-        }
+        updateEnabledFeatureSets(this.enabledFeatureSets, params);
         break;
       }
 
@@ -251,8 +251,13 @@ export class EditorMcplServer {
     const name = params.name as string;
     const args = (params.arguments ?? {}) as Record<string, unknown>;
 
+    if (!knownTools.has(name)) {
+      this.conn!.sendError(req.id!, -32601, `Unknown tool: ${name}`);
+      return;
+    }
+
     const fs = featureSetForTool(name);
-    if (!isEnabled(fs, this.enabledFeatureSets)) {
+    if (this.mcplEnabled && !isEnabled(fs, this.enabledFeatureSets)) {
       this.conn!.sendError(req.id!, -32001, `Feature set not enabled: ${fs}`);
       return;
     }
@@ -260,7 +265,7 @@ export class EditorMcplServer {
     switch (name) {
       case 'get_document': {
         const checkpoint = args.atCheckpoint as string | undefined;
-        const text = checkpoint
+        const text = checkpoint !== undefined
           ? this.doc.getTextAt(checkpoint)
           : this.doc.getText();
 
@@ -280,21 +285,44 @@ export class EditorMcplServer {
 
       case 'edit_document': {
         const operations = args.operations as import('./document.js').EditOperation[];
-        const { text, sequence, changes } = this.doc.applyEdits(operations, 'agent');
+        if (!Array.isArray(operations)) {
+          this.conn!.sendResponse(req.id!, {
+            content: [textContent('Invalid arguments: operations must be an array')],
+            isError: true,
+          });
+          return;
+        }
+
+        const prevVersion = this.doc.getVersion();
+        let editResult: { text: string; version: number; sequence: number; changes: unknown };
+        try {
+          editResult = this.doc.applyEdits(operations, 'agent');
+        } catch (err) {
+          this.conn!.sendResponse(req.id!, {
+            content: [textContent(err instanceof Error ? err.message : String(err))],
+            isError: true,
+          });
+          return;
+        }
+
+        const { text, version, sequence, changes } = editResult;
         const checkpoint = `seq_${sequence}`;
-        const parent = this.currentCheckpoint;
-        this.currentCheckpoint = checkpoint;
 
-        // Broadcast to browser clients so they see the edit in real-time
-        this.broadcastFn?.(changes, 'agent');
+        if (version !== prevVersion) {
+          const parent = this.currentCheckpoint;
+          this.currentCheckpoint = checkpoint;
 
-        // Send state/update to host
-        if (this.conn && isEnabled('editor.observe', this.enabledFeatureSets)) {
-          this.conn.sendRequest(method.STATE_UPDATE, {
-            featureSet: 'editor.observe',
-            checkpoint,
-            parent,
-          } satisfies StateUpdateParams).catch(() => {});
+          // Broadcast to browser clients so they see the edit in real-time
+          this.broadcastFn?.(changes, 'agent');
+
+          // Send state/update to host
+          if (this.conn && this.mcplEnabled && isEnabled('editor.observe', this.enabledFeatureSets)) {
+            this.conn.sendRequest(method.STATE_UPDATE, {
+              featureSet: 'editor.observe',
+              checkpoint,
+              parent,
+            } satisfies StateUpdateParams).catch(() => {});
+          }
         }
 
         this.conn!.sendResponse(req.id!, {
@@ -315,9 +343,6 @@ export class EditorMcplServer {
         });
         break;
       }
-
-      default:
-        this.conn!.sendError(req.id!, -32601, `Unknown tool: ${name}`);
     }
   }
 
@@ -326,7 +351,16 @@ export class EditorMcplServer {
   // ==========================================================================
 
   private handleRollback(req: JsonRpcRequest, params: Record<string, unknown>): void {
-    const checkpoint = params.checkpoint as string;
+    const checkpoint = params.checkpoint;
+    if (typeof checkpoint !== 'string') {
+      this.conn!.sendResponse(req.id!, {
+        checkpoint: String(checkpoint ?? ''),
+        success: false,
+        reason: 'Checkpoint not found',
+      });
+      return;
+    }
+
     const text = this.doc.getTextAt(checkpoint);
 
     if (text === null) {
@@ -339,12 +373,15 @@ export class EditorMcplServer {
     }
 
     // Apply as a new edit (creates a forward-moving sequence)
-    const { sequence } = this.doc.applyEdits(
+    const { sequence, changes } = this.doc.applyEdits(
       [{ type: 'replace_all', text }],
       'rollback',
     );
     const newCheckpoint = `seq_${sequence}`;
     this.currentCheckpoint = newCheckpoint;
+
+    // Broadcast to browser clients so they stay in sync after rollback
+    this.broadcastFn?.(changes, 'rollback');
 
     this.conn!.sendResponse(req.id!, {
       checkpoint: newCheckpoint,

@@ -11,12 +11,24 @@
  */
 
 import { ChangeSet, Text } from '@codemirror/state';
-import { JsStore } from '@animalabs/chronicle';
-import type { JsRecord } from '@animalabs/chronicle';
+import type { JsStore } from '@animalabs/chronicle';
 
 // ============================================================================
-// Types
+// Types & Errors
 // ============================================================================
+
+/** Thrown when an update or edit fails an optimistic version check. */
+export class VersionConflictError extends Error {
+  readonly expectedVersion: number;
+  readonly actualVersion: number;
+
+  constructor(expectedVersion: number, actualVersion: number) {
+    super(`Version conflict: expected ${expectedVersion}, actual ${actualVersion}`);
+    this.name = 'VersionConflictError';
+    this.expectedVersion = expectedVersion;
+    this.actualVersion = actualVersion;
+  }
+}
 
 /** Serialized update as stored in doc.op records. */
 export interface SerializedUpdate {
@@ -40,6 +52,130 @@ export interface OutlineEntry {
   line: number;
 }
 
+export interface ChangeSpecRange {
+  from: number;
+  to: number;
+  insert: string;
+}
+
+// ============================================================================
+// Pure edit & diff helpers
+// ============================================================================
+
+function assertValidInteger(value: number, name: string): void {
+  if (typeof value !== 'number' || !Number.isInteger(value)) {
+    throw new RangeError(`${name} must be an integer, got ${value}`);
+  }
+}
+
+/**
+ * Apply a sequence of line-based EditOperations to `text`, returning the new text.
+ * Validates all 1-indexed line bounds and operation types before mutating.
+ */
+export function applyEditOperations(initialText: string, operations: EditOperation[]): string {
+  if (!Array.isArray(operations)) {
+    throw new TypeError('operations must be an array');
+  }
+
+  let text = initialText;
+
+  for (const op of operations) {
+    if (!op || typeof op !== 'object') {
+      throw new TypeError('Each edit operation must be an object');
+    }
+    if (typeof op.text !== 'string') {
+      throw new TypeError(`Edit operation "${String((op as { type?: unknown }).type)}" requires string text`);
+    }
+
+    switch (op.type) {
+      case 'replace_all':
+        text = op.text;
+        break;
+
+      case 'replace_range': {
+        const lines = text.split('\n');
+        const startLine = op.startLine ?? 1;
+        const endLine = op.endLine ?? lines.length;
+        assertValidInteger(startLine, 'startLine');
+        assertValidInteger(endLine, 'endLine');
+
+        if (startLine < 1) {
+          throw new RangeError(`startLine (${startLine}) must be >= 1`);
+        }
+        if (startLine > lines.length) {
+          throw new RangeError(`startLine (${startLine}) exceeds document line count (${lines.length})`);
+        }
+        if (endLine < startLine) {
+          throw new RangeError(`endLine (${endLine}) must be >= startLine (${startLine})`);
+        }
+        if (endLine > lines.length) {
+          throw new RangeError(`endLine (${endLine}) exceeds document line count (${lines.length})`);
+        }
+
+        const start = startLine - 1;
+        const deleteCount = endLine - startLine + 1;
+        const newLines = op.text.split('\n');
+        lines.splice(start, deleteCount, ...newLines);
+        text = lines.join('\n');
+        break;
+      }
+
+      case 'insert_after': {
+        const lines = text.split('\n');
+        const after = op.line ?? 0;
+        assertValidInteger(after, 'line');
+
+        if (after < 0) {
+          throw new RangeError(`line (${after}) must be >= 0`);
+        }
+        if (after > lines.length) {
+          throw new RangeError(`line (${after}) exceeds document line count (${lines.length})`);
+        }
+
+        const newLines = op.text.split('\n');
+        lines.splice(after, 0, ...newLines);
+        text = lines.join('\n');
+        break;
+      }
+
+      default:
+        throw new Error(`Unknown edit operation type: ${String((op as { type?: unknown }).type)}`);
+    }
+  }
+
+  return text;
+}
+
+/**
+ * Compute a minimal single-span replacement `{ from, to, insert }` that transforms
+ * `oldText` into `newText` by trimming their common prefix and common suffix.
+ */
+export function computeChangeSpec(oldText: string, newText: string): ChangeSpecRange {
+  const oldLen = oldText.length;
+  const newLen = newText.length;
+  const minLen = Math.min(oldLen, newLen);
+
+  let prefix = 0;
+  while (prefix < minLen && oldText.charCodeAt(prefix) === newText.charCodeAt(prefix)) {
+    prefix++;
+  }
+
+  const maxSuffix = minLen - prefix;
+  let suffix = 0;
+  while (
+    suffix < maxSuffix &&
+    oldText.charCodeAt(oldLen - 1 - suffix) === newText.charCodeAt(newLen - 1 - suffix)
+  ) {
+    suffix++;
+  }
+
+  return {
+    from: prefix,
+    to: oldLen - suffix,
+    insert: newText.slice(prefix, newLen - suffix),
+  };
+}
+
 // ============================================================================
 // DocumentModel
 // ============================================================================
@@ -49,11 +185,11 @@ const CHECKPOINT_INTERVAL = 100;
 export class DocumentModel {
   private store: JsStore;
   private doc: Text;
-  /** Version = number of doc.op records processed. Maps to Chronicle sequence offset. */
+  /** Version = number of doc.op records applied since init baseline. */
   private version = 0;
-  /** Sequence number of the baseline (last checkpoint or 0). */
-  private baselineSeq = 0;
   private opsSinceCheckpoint = 0;
+  /** Exact Chronicle sequence numbers for each applied version (1-indexed via index + 1). */
+  private opSequences: number[] = [];
 
   constructor(store: JsStore) {
     this.store = store;
@@ -62,6 +198,11 @@ export class DocumentModel {
 
   /** Initialize from store — find latest checkpoint + replay ops. */
   init(): void {
+    this.doc = Text.of(['']);
+    this.version = 0;
+    this.opsSinceCheckpoint = 0;
+    this.opSequences = [];
+
     const checkpoints = this.store.query({
       types: ['doc.checkpoint'],
       reverse: true,
@@ -74,7 +215,6 @@ export class DocumentModel {
       const payload = JSON.parse(Buffer.from(cp.payload).toString('utf-8'));
       this.doc = Text.of(payload.text.split('\n'));
       fromSeq = cp.sequence;
-      this.baselineSeq = fromSeq;
     }
 
     // Replay ops since checkpoint
@@ -91,6 +231,7 @@ export class DocumentModel {
           this.doc = changes.apply(this.doc);
           this.version++;
           this.opsSinceCheckpoint++;
+          this.opSequences.push(record.sequence);
         } catch {
           // Skip invalid ops (e.g., from older full-text format)
         }
@@ -116,7 +257,7 @@ export class DocumentModel {
   /** Get document text at a historical checkpoint. */
   getTextAt(checkpoint: string): string | null {
     const seq = this.parseCheckpoint(checkpoint);
-    if (seq === null) return null;
+    if (seq === null || seq > this.store.currentSequence()) return null;
 
     const checkpoints = this.store.query({
       types: ['doc.checkpoint'],
@@ -159,18 +300,30 @@ export class DocumentModel {
   /**
    * Apply a CM6 ChangeSet from a browser client.
    * Returns the assigned version and sequence for confirmation.
+   * If `expectedVersion` is provided and does not match the current version,
+   * throws `VersionConflictError` without mutating state.
    */
-  applyUpdate(changesJSON: unknown, clientID: string): { version: number; sequence: number } {
+  applyUpdate(
+    changesJSON: unknown,
+    clientID: string,
+    expectedVersion?: number,
+  ): { version: number; sequence: number } {
+    if (expectedVersion !== undefined && expectedVersion !== this.version) {
+      throw new VersionConflictError(expectedVersion, this.version);
+    }
+
     const changes = ChangeSet.fromJSON(changesJSON);
-    this.doc = changes.apply(this.doc);
+    const nextDoc = changes.apply(this.doc);
 
     const record = this.store.appendJson('doc.op', {
       changes: changesJSON,
       clientID,
     } satisfies SerializedUpdate);
 
+    this.doc = nextDoc;
     this.version++;
     this.opsSinceCheckpoint++;
+    this.opSequences.push(record.sequence);
     this.maybeCheckpoint();
 
     return { version: this.version, sequence: record.sequence };
@@ -178,66 +331,85 @@ export class DocumentModel {
 
   /**
    * Apply edit operations from the agent (tool calls).
-   * Converts line-based operations to a CM6 ChangeSet, applies it,
+   * Converts line-based operations to a minimal CM6 ChangeSet, applies it,
    * and returns the update for broadcasting to browser clients.
+   * If `expectedVersion` is provided and does not match the current version,
+   * throws `VersionConflictError` without mutating state.
    */
-  applyEdits(operations: EditOperation[], clientID: string): { text: string; version: number; sequence: number; changes: unknown } {
-    let text = this.doc.toString();
-
-    for (const op of operations) {
-      switch (op.type) {
-        case 'replace_all':
-          text = op.text;
-          break;
-        case 'replace_range': {
-          const lines = text.split('\n');
-          const start = (op.startLine ?? 1) - 1;
-          const end = (op.endLine ?? lines.length) - 1;
-          const newLines = op.text.split('\n');
-          lines.splice(start, end - start + 1, ...newLines);
-          text = lines.join('\n');
-          break;
-        }
-        case 'insert_after': {
-          const lines = text.split('\n');
-          const after = op.line ?? 0;
-          const newLines = op.text.split('\n');
-          lines.splice(after, 0, ...newLines);
-          text = lines.join('\n');
-          break;
-        }
-      }
+  applyEdits(
+    operations: EditOperation[],
+    clientID: string,
+    expectedVersion?: number,
+  ): { text: string; version: number; sequence: number; changes: unknown } {
+    if (expectedVersion !== undefined && expectedVersion !== this.version) {
+      throw new VersionConflictError(expectedVersion, this.version);
     }
 
-    // Create a ChangeSet that replaces the entire document with the new text
-    const changes = ChangeSet.of(
-      { from: 0, to: this.doc.length, insert: text },
-      this.doc.length,
-    );
+    const oldText = this.doc.toString();
+    const text = applyEditOperations(oldText, operations);
+
+    if (operations.length === 0) {
+      return {
+        text,
+        version: this.version,
+        sequence: this.store.currentSequence(),
+        changes: ChangeSet.empty(this.doc.length).toJSON(),
+      };
+    }
+
+    const spec = computeChangeSpec(oldText, text);
+    const changes = ChangeSet.of(spec, this.doc.length);
     const changesJSON = changes.toJSON();
-    this.doc = changes.apply(this.doc);
+    const nextDoc = changes.apply(this.doc);
 
     const record = this.store.appendJson('doc.op', {
       changes: changesJSON,
       clientID,
     } satisfies SerializedUpdate);
 
+    this.doc = nextDoc;
     this.version++;
     this.opsSinceCheckpoint++;
+    this.opSequences.push(record.sequence);
     this.maybeCheckpoint();
 
     return { text, version: this.version, sequence: record.sequence, changes: changesJSON };
   }
 
-  /** Get document outline (headings with line numbers). */
+  /** Get document outline (headings with line numbers, ignoring fenced code blocks). */
   getOutline(): OutlineEntry[] {
     const text = this.doc.toString();
     const lines = text.split('\n');
     const outline: OutlineEntry[] = [];
+    let activeFence: { char: string; length: number } | null = null;
+
     for (let i = 0; i < lines.length; i++) {
-      const match = lines[i]!.match(/^(#{1,6})\s+(.+)/);
+      const line = lines[i]!.replace(/\r$/, '');
+      const fenceMatch = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
+      if (fenceMatch) {
+        const marker = fenceMatch[1]!;
+        const rest = fenceMatch[2]!;
+        if (!activeFence) {
+          // Backtick info strings cannot contain backticks per CommonMark
+          if (!(marker[0] === '`' && rest.includes('`'))) {
+            activeFence = { char: marker[0]!, length: marker.length };
+          }
+          continue;
+        }
+        if (marker[0] === activeFence.char && marker.length >= activeFence.length && rest.trim() === '') {
+          activeFence = null;
+          continue;
+        }
+      }
+
+      if (activeFence) continue;
+
+      const match = line.match(/^(#{1,6})\s+(.+)/);
       if (match) {
-        outline.push({ level: match[1]!.length, text: match[2]!, line: i + 1 });
+        const headingText = match[2]!.trim();
+        if (headingText.length > 0) {
+          outline.push({ level: match[1]!.length, text: headingText, line: i + 1 });
+        }
       }
     }
     return outline;
@@ -248,6 +420,7 @@ export class DocumentModel {
   }
 
   parseCheckpoint(checkpoint: string): number | null {
+    if (typeof checkpoint !== 'string') return null;
     const match = checkpoint.match(/^seq_(\d+)$/);
     if (!match) return null;
     return parseInt(match[1]!, 10);
@@ -260,20 +433,29 @@ export class DocumentModel {
 
   /**
    * Get all updates since a given version (for catch-up).
-   * Returns serialized updates that a client can apply.
+   * Returns serialized updates that a client can apply to advance from `version`
+   * to the current version, resilient to interleaved non-op records (chat, checkpoints).
    */
   getUpdatesSince(version: number): SerializedUpdate[] {
-    // version = number of doc.ops already seen
-    // We need doc.ops from (baselineSeq + version + 1) to current
-    const fromSeq = this.baselineSeq + version + 1;
+    if (typeof version !== 'number' || !Number.isInteger(version) || version < 0) {
+      throw new RangeError(`version must be a non-negative integer, got ${version}`);
+    }
+    if (version >= this.version) {
+      return [];
+    }
+
+    const wantedSeqs = this.opSequences.slice(version);
+    const wantedSet = new Set(wantedSeqs);
+    const fromSeq = wantedSeqs[0]!;
+
     const ops = this.store.query({
       types: ['doc.op'],
       fromSequence: fromSeq,
     });
 
-    return ops.map(record => {
-      return JSON.parse(Buffer.from(record.payload).toString('utf-8')) as SerializedUpdate;
-    });
+    return ops
+      .filter(record => wantedSet.has(record.sequence))
+      .map(record => JSON.parse(Buffer.from(record.payload).toString('utf-8')) as SerializedUpdate);
   }
 
   private maybeCheckpoint(): void {

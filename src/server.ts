@@ -238,6 +238,13 @@ export class EditorServer {
         const clientVersion = msg.version as number;
         const updates = msg.updates as Array<{ changes: unknown; clientID: string }>;
 
+        if (typeof clientVersion !== 'number' || !Number.isInteger(clientVersion) || clientVersion < 0) {
+          return;
+        }
+        if (!Array.isArray(updates) || updates.length === 0) {
+          return;
+        }
+
         if (clientVersion !== this.doc.getVersion()) {
           // Client is behind — send them the updates they missed
           const missed = this.doc.getUpdatesSince(clientVersion);
@@ -252,7 +259,7 @@ export class EditorServer {
         const confirmed: Array<{ changes: unknown; clientID: string }> = [];
 
         for (const update of updates) {
-          const { version } = this.doc.applyUpdate(update.changes, update.clientID);
+          this.doc.applyUpdate(update.changes, update.clientID);
           confirmed.push({ changes: update.changes, clientID: update.clientID });
         }
 
